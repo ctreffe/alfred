@@ -58,9 +58,9 @@ def removed_queued_agent_does_not_stop_later_saves():
     first_event = sa._queue.queue[0][4]
     controller.remove_agent("removed")
     start_worker()
-    controller.save_with_agent({"value": 7}, "good", level=1, sync=True)
     assert first_event.wait(1)
     assert isinstance(first_event.exception, KeyError)
+    controller.save_with_agent({"value": 7}, "good", level=1, sync=True)
     assert sa.logging.CRITICAL in levels
     assert saved == [{"value": 7}]
     assert sa._thread.is_alive()

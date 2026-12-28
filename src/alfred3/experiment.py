@@ -42,7 +42,7 @@ from ._version import __version__
 from .alfredlog import QueuedLoggingInterface
 from .config import ExperimentConfig, ExperimentSecrets
 from .data_manager import DataManager
-from .exceptions import AbortMove, AlfredError
+from .exceptions import AbortMove, AlfredError, SavingAgentRunException
 from .export import Exporter
 from .page import Page, _NothingHerePage
 from .saving_agent import DataSaver, MongoSavingAgent
@@ -1177,15 +1177,28 @@ class ExperimentSession:
                 self.log.debug("Saving is disabled.")
                 return
 
-        data = self.data_manager.session_data
-        self.data_saver.main.save_with_all_agents(data=data, level=99, sync=sync)
+        if not self.config.getboolean("data", "save_data"):
+            return
+
+        try:
+            data = self.data_manager.session_data
+        except Exception as exc:
+            errors = [exc]
+        else:
+            errors = self.data_saver.main._save_batch(
+                lambda agent: data.copy(), 99, sync
+            )
 
         if self.root_section.unlinked_data:
-            for agent in self.data_saver.unlinked.agents.values():
-                data = self.data_manager.unlinked_data_with(agent)
-                self.data_saver.unlinked.save_with_agent(
-                    data=data, name=agent.name, level=99, sync=sync
+            errors.extend(
+                self.data_saver.unlinked._save_batch(
+                    self.data_manager.unlinked_data_with, 99, sync
                 )
+            )
+
+        if errors:
+            cause = ExceptionGroup("Session saving errors", errors)
+            raise SavingAgentRunException("Session data could not be saved.") from cause
 
     @property
     def content(self):

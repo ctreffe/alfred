@@ -899,22 +899,28 @@ class SavingAgentController:
         Raises:
             SavingAgentRunException: If a synchronous saving task fails.
         """
+        errors = self._save_batch(lambda agent: data.copy(), level, sync, data_time)
+        if errors:
+            raise SavingAgentRunException(
+                "One or more saving tasks failed. All configured agents were attempted."
+            ) from errors[0]
+
+    def _save_batch(self, prepare, level, sync, data_time=None):
+        """Attempt each write independently, including per-agent preparation."""
         errors = []
-        for agent in tuple(self.agents.values()):
+        agents = tuple(self.agents.values())
+        for agent in agents:
             try:
                 self._queue_task(
-                    data=data,
+                    data=prepare(agent),
                     level=level,
                     agent_name=agent.name,
                     sync=sync,
                     data_time=data_time,
                 )
-            except SavingAgentRunException as exc:
+            except Exception as exc:
                 errors.append(exc)
-        if errors:
-            raise SavingAgentRunException(
-                "One or more saving tasks failed. All configured agents were attempted."
-            ) from errors[0]
+        return errors
 
     def save_with_agent(
         self,
