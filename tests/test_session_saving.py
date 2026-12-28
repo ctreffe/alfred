@@ -134,7 +134,9 @@ def test_finish_writes_each_copy_once(session, tmp_path, failure, monkeypatch):
         # Put the failing agent before the healthy local writer.
         controller = session.data_saver.unlinked
         controller.remove_agent(local.name)
-        broken_ul = FailingAgent(experiment=session, name="broken_ul", activation_level=99)
+        broken_ul = FailingAgent(
+            experiment=session, name="broken_ul", activation_level=99
+        )
         monkeypatch.setattr(broken_ul, "_save", Mock(side_effect=OSError("unlinked")))
         controller.append(broken_ul)
         controller.append(local)
