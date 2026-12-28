@@ -29,36 +29,45 @@ _logger = logging.getLogger(__name__)
 # def _do_saving(self, data: dict, name: str, level: int, data_time: float):
 
 
+class _SavingEvent(threading.Event):
+    """Signal task completion while retaining an unexpected saving error."""
+
+    def __init__(self):
+        super().__init__()
+        self.exception = None
+        self.saved = False
+
+
 def _save_worker():
     """Takes a data dictionary and saving_agent_controller from the
     global saving queue and calls the saving method of the controller.
     """
-    try:
-        while True:
-            try:
-                (
-                    _,
-                    t,
-                    lvl,
-                    _,
-                    event,
-                    data,
-                    sa_controller,
-                    agent_name,
-                ) = _queue.get_nowait()
-            except queue.Empty:
-                break
-            sa_controller._do_saving(
+    while True:
+        try:
+            (
+                _,
+                t,
+                lvl,
+                _,
+                event,
+                data,
+                sa_controller,
+                agent_name,
+            ) = _queue.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            event.saved = sa_controller._do_saving(
                 data=data, agent_name=agent_name, level=lvl, data_time=t
             )
+        except Exception as exc:
+            event.exception = exc
+            _logger.critical(
+                "Saving task failed. Continuing with remaining tasks.", exc_info=True
+            )
+        finally:
             event.set()
             _queue.task_done()
-    except Exception as e:
-        _logger.critical(
-            "CRITICAL ERROR: Exception occured during save worker execution."
-        )
-        _logger.exception("")
-        raise e
 
 
 def _save_looper(sleeptime: int = 1):
@@ -886,15 +895,48 @@ class SavingAgentController:
                 True, the experiment will continue only after the task
                 was completed. Defaults to False.
             data_time: Time of saving
+
+        Raises:
+            SavingAgentRunException: If a synchronous saving task fails.
         """
-        for agent in self.agents.values():
-            self._queue_task(
-                data=data,
-                level=level,
-                agent_name=agent.name,
-                sync=sync,
-                data_time=data_time,
-            )
+        errors = self._save_batch(lambda agent: data.copy(), level, sync, data_time)
+        if errors:
+            raise SavingAgentRunException(
+                "One or more saving tasks failed. All configured agents were attempted."
+            ) from errors[0]
+
+    def _save_batch(self, prepare, level, sync, data_time=None, *, require_one=False):
+        """Attempt all writes. At completion one confirmed copy suffices."""
+        errors = []
+        any_saved = False
+        agents = tuple(self.agents.values())
+        if require_one:
+            agents = tuple(a for a in agents if a.activation_level <= level)
+            if not agents:
+                return [SavingAgentRunException("No eligible saving agent.")]
+
+        for agent in agents:
+            try:
+                saved = self._queue_task(
+                    data=prepare(agent),
+                    level=level,
+                    agent_name=agent.name,
+                    sync=sync,
+                    data_time=data_time,
+                )
+                if require_one and not saved:
+                    raise SavingAgentRunException(
+                        f"Final write for agent '{agent.name}' was skipped."
+                    )
+                if saved:
+                    any_saved = True
+            except Exception as exc:
+                if require_one:
+                    self.log.exception(f"Final write for agent '{agent.name}' failed.")
+                errors.append(exc)
+        if require_one and any_saved:
+            return []
+        return errors
 
     def save_with_agent(
         self,
@@ -916,6 +958,9 @@ class SavingAgentController:
             sync: Whether to synchronise the task. If
                 True, the experiment will continue only after the task
                 was completed. Defaults to False.
+
+        Raises:
+            SavingAgentRunException: If a synchronous saving task fails.
         """
         self._queue_task(
             data=data, level=level, agent_name=name, sync=sync, data_time=data_time
@@ -946,13 +991,18 @@ class SavingAgentController:
         task_id = uuid4()
 
         priority = 1 if sync else 5
-        e = threading.Event()
+        e = _SavingEvent()
 
         task = (priority, save_time, level, task_id, e, data, self, agent_name)
         _queue.put(task)
 
         if sync:
             e.wait()
+            if e.exception is not None:
+                raise SavingAgentRunException(
+                    f"Saving task for agent '{agent_name}' failed."
+                ) from e.exception
+            return e.saved
 
     def _do_saving(self, data: dict, agent_name: str, level: int, data_time: float):
         """
@@ -971,7 +1021,7 @@ class SavingAgentController:
         agent = self.agents[agent_name]
         saved, reason = agent.save_data(data=data, level=level, data_time=data_time)
 
-        if not saved and not reason == "time":
+        if not saved and reason not in ("time", "level"):
             self.log.warning(
                 f"Saving with {agent} failed. Attempting to save with failure saving"
                 " agent now."
@@ -991,6 +1041,9 @@ class SavingAgentController:
                     " saving. Saving task was not completed."
                 )
                 self.log.critical(msg)
+                raise SavingAgentRunException(msg)
+            return any_failure_saved
+        return saved
 
     def run_saving_agents(self, level: int, sync: bool = False):
         """Automatically gets experimental data, inserts the current

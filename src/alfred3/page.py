@@ -16,7 +16,7 @@ from . import saving_agent
 from ._core import ExpMember
 from ._helper import inherit_kwargs
 from .element.misc import HideNavigation, Style
-from .exceptions import AbortMove, AlfredError
+from .exceptions import AbortMove, AlfredError, SavingAgentRunException
 
 
 @inherit_kwargs
@@ -1596,18 +1596,20 @@ class UnlinkedDataPage(NoDataPage):
         if not unlinked_agents and not debug_enabled:
             self.log.warning("No saving agent for unlinked data available.")
 
-        for agent in self._experiment.data_saver.unlinked.agents.values():
+        def prepare(agent):
+            manager = self.experiment.data_manager
             if self.encrypt == "agent":
-                data = self.experiment.data_manager.unlinked_data_with(agent)
-            elif self.encrypt == "always":
-                data = self.experiment.data_manager.unlinked_data
-                data = self.experiment.data_manager.encrypt_values(data)
-            elif self.encrypt == "never":
-                data = self.experiment.data_manager.unlinked_data
+                return manager.unlinked_data_with(agent)
+            if self.encrypt == "always":
+                return manager.encrypt_values(manager.unlinked_data)
+            if self.encrypt == "never":
+                return manager.unlinked_data
+            raise ValueError(f"Unknown encryption mode: {self.encrypt!r}")
 
-            self.exp.data_saver.unlinked.save_with_agent(
-                data=data, name=agent.name, level=level, sync=sync
-            )
+        errors = self.exp.data_saver.unlinked._save_batch(prepare, level, sync)
+        if errors:
+            cause = ExceptionGroup("Unlinked saving errors", errors)
+            raise SavingAgentRunException("Unlinked saving failed.") from cause
 
 
 class _CustomSavingPage(Page, ABC):

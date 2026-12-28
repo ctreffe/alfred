@@ -43,7 +43,7 @@ from ._version import __version__
 from .alfredlog import QueuedLoggingInterface
 from .config import ExperimentConfig, ExperimentSecrets
 from .data_manager import DataManager
-from .exceptions import AbortMove, AlfredError
+from .exceptions import AbortMove, AlfredError, SavingAgentRunException
 from .export import Exporter
 from .page import Page, _NothingHerePage
 from .saving_agent import DataSaver, MongoSavingAgent
@@ -1120,9 +1120,21 @@ class ExperimentSession:
             msg = "ExperimentSession.finish() called. Session is finishing."
 
         self.log.info(msg)
-        self.finished = True
+        self.finished = False
         self._close_previous_pages()
-        self._save_data(sync=True)
+        try:
+            self._save_data(sync=True, final=True)
+        except SavingAgentRunException as save_error:
+            # Export the available data without reporting a completed session.
+            try:
+                self._export_data()
+            except Exception as export_error:
+                cause = ExceptionGroup(
+                    "Save and export failed", [save_error, export_error]
+                )
+                raise SavingAgentRunException("Final saving failed.") from cause
+            raise
+        self.finished = True
         self._export_data()
 
     def _close_previous_pages(self):
@@ -1155,7 +1167,7 @@ class ExperimentSession:
         ):
             exporter.export(DataManager.HISTORY)
 
-    def _save_data(self, sync: bool = False):
+    def _save_data(self, sync: bool = False, *, final: bool = False):
         """
         Saves data with the main and unlinked saving agents.
 
@@ -1165,6 +1177,8 @@ class ExperimentSession:
         Args:
             sync: If *True*, the experiment will only proceed after the
                 saving task was completed.
+            final: Save unlinked data first and require one confirmed copy
+                of each present data type before completing the session.
 
         .. warning::
            Note that a call to this function will NOT prompt a call to
@@ -1178,15 +1192,39 @@ class ExperimentSession:
                 self.log.debug("Saving is disabled.")
                 return
 
-        data = self.data_manager.session_data
-        self.data_saver.main.save_with_all_agents(data=data, level=99, sync=sync)
+        if not self.config.getboolean("data", "save_data"):
+            return
 
-        if self.root_section.unlinked_data:
-            for agent in self.data_saver.unlinked.agents.values():
-                data = self.data_manager.unlinked_data_with(agent)
-                self.data_saver.unlinked.save_with_agent(
-                    data=data, name=agent.name, level=99, sync=sync
+        def save_unlinked():
+            try:
+                if not self.root_section.unlinked_data:
+                    return []
+            except Exception as exc:
+                return [exc]
+            return self.data_saver.unlinked._save_batch(
+                self.data_manager.unlinked_data_with, 99, sync, require_one=final
+            )
+
+        # Only the final main snapshot depends on the unlinked write outcome.
+        errors = save_unlinked() if final else []
+        try:
+            data = self.data_manager.session_data
+        except Exception as exc:
+            errors.append(exc)
+        else:
+            if final:
+                data["exp_finished"] = not errors
+            errors.extend(
+                self.data_saver.main._save_batch(
+                    lambda agent: data.copy(), 99, sync, require_one=final
                 )
+            )
+        if not final:
+            errors.extend(save_unlinked())
+
+        if errors:
+            cause = ExceptionGroup("Session saving errors", errors)
+            raise SavingAgentRunException("Session data could not be saved.") from cause
 
     @property
     def content(self):
