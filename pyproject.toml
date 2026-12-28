@@ -9,7 +9,7 @@ authors = [
     { name = "Paul Wiemann" },
 ]
 license = "MIT"
-license-files = ["LICENSE.md"]
+license-files = ["LICENSE"]
 keywords = ["social science", "web experiment"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
