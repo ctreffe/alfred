@@ -35,6 +35,7 @@ class _SavingEvent(threading.Event):
     def __init__(self):
         super().__init__()
         self.exception = None
+        self.saved = False
 
 
 def _save_worker():
@@ -56,7 +57,7 @@ def _save_worker():
         except queue.Empty:
             break
         try:
-            sa_controller._do_saving(
+            event.saved = sa_controller._do_saving(
                 data=data, agent_name=agent_name, level=lvl, data_time=t
             )
         except Exception as exc:
@@ -905,21 +906,37 @@ class SavingAgentController:
                 "One or more saving tasks failed. All configured agents were attempted."
             ) from errors[0]
 
-    def _save_batch(self, prepare, level, sync, data_time=None):
-        """Attempt each write independently, including per-agent preparation."""
+    def _save_batch(self, prepare, level, sync, data_time=None, *, require_one=False):
+        """Attempt all writes. At completion one confirmed copy suffices."""
         errors = []
+        any_saved = False
         agents = tuple(self.agents.values())
+        if require_one:
+            agents = tuple(a for a in agents if a.activation_level <= level)
+            if not agents:
+                return [SavingAgentRunException("No eligible saving agent.")]
+
         for agent in agents:
             try:
-                self._queue_task(
+                saved = self._queue_task(
                     data=prepare(agent),
                     level=level,
                     agent_name=agent.name,
                     sync=sync,
                     data_time=data_time,
                 )
+                if require_one and not saved:
+                    raise SavingAgentRunException(
+                        f"Final write for agent '{agent.name}' was skipped."
+                    )
+                if saved:
+                    any_saved = True
             except Exception as exc:
+                if require_one:
+                    self.log.exception(f"Final write for agent '{agent.name}' failed.")
                 errors.append(exc)
+        if require_one and any_saved:
+            return []
         return errors
 
     def save_with_agent(
@@ -986,6 +1003,7 @@ class SavingAgentController:
                 raise SavingAgentRunException(
                     f"Saving task for agent '{agent_name}' failed."
                 ) from e.exception
+            return e.saved
 
     def _do_saving(self, data: dict, agent_name: str, level: int, data_time: float):
         """
@@ -1025,6 +1043,8 @@ class SavingAgentController:
                 )
                 self.log.critical(msg)
                 raise SavingAgentRunException(msg)
+            return any_failure_saved
+        return saved
 
     def run_saving_agents(self, level: int, sync: bool = False):
         """Automatically gets experimental data, inserts the current
