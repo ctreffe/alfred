@@ -334,6 +334,13 @@ class MovementManager:
         self.current_page = self.exp.root_section.all_pages_list[self.current_index]
 
     def _move(self, direction: str) -> tuple[int, int]:
+        # Session.forward/backward/jump also call this entry point directly.
+        with self.exp._transition_lock:
+            if self.exp._saving_failed:
+                return self.exp._abort_saving_failure()
+            return self._navigate(direction)
+
+    def _navigate(self, direction):
         if self.exp.session_expired:
             return self.exp.abort(
                 reason="session timed out",
@@ -481,6 +488,12 @@ class MovementManager:
         self.history.append(move)
 
     def move(self, direction):
+        with self.exp._transition_lock:
+            if self.exp._saving_failed:
+                return self.exp._abort_saving_failure()
+            return self._move_unless_aborted(direction)
+
+    def _move_unless_aborted(self, direction):
         if self.exp.session_expired:
             return self.exp.abort(
                 reason="session timed out",
