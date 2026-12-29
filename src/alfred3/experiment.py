@@ -31,6 +31,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from inspect import isclass
 from pathlib import Path
+from threading import RLock
 from uuid import uuid4
 
 import yaml
@@ -713,6 +714,8 @@ class ExperimentSession:
         self._session = ""  # docs in getter
 
         self.session_timeout = timeout  # docs in getter
+        self._expiry_lock = RLock()
+        self._expiring = False
         self.finished: bool = False  # docs in getter
         self.aborted: bool = False  # docs in getter
 
@@ -956,6 +959,27 @@ class ExperimentSession:
                 f"Experiment session started with a jump. Jumping to Page '{jumpto}'."
             )
             self.movement_manager.move("jump", to=jumpto)
+
+    def _abort_if_expired(self) -> bool:
+        """Stop late moves and abort a still active session exactly once."""
+        with self._expiry_lock:
+            if self.start_time is None or not self.session_expired:
+                return False
+            if self.finished or self.aborted or self._expiring:
+                return True
+
+            # An abort callback can itself request a move.
+            self._expiring = True
+            try:
+                self.abort(
+                    reason="session timed out",
+                    title="Session expired",
+                    icon="hourglass-end",
+                    msg="Sorry! The experiment session timed out.",
+                )
+            finally:
+                self._expiring = False
+            return True
 
     def abort(
         self,
@@ -2325,8 +2349,9 @@ class ExperimentSession:
         """
         int: The session's timeout (in seconds).
 
-        After expiration of the timeout, the session will abort on
-        the next move.
+        After the timeout, an active session aborts on the next page
+        request or move. Answers submitted with a late move are retained
+        in the aborted session.
 
         The default timeout is 24 hours. You can set the timeout in
         experiment setup. In the example below, we set the timeout
