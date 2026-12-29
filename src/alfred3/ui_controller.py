@@ -334,13 +334,8 @@ class MovementManager:
         self.current_page = self.exp.root_section.all_pages_list[self.current_index]
 
     def _move(self, direction: str) -> tuple[int, int]:
-        if self.exp.session_expired:
-            return self.exp.abort(
-                reason="session timed out",
-                title="Session expired",
-                icon="hourglass-end",
-                msg="Sorry! The experiment session timed out.",
-            )
+        if self.exp._abort_if_expired():
+            return
 
         if self.exp.aborted:
             self.log.debug(
@@ -481,13 +476,8 @@ class MovementManager:
         self.history.append(move)
 
     def move(self, direction):
-        if self.exp.session_expired:
-            return self.exp.abort(
-                reason="session timed out",
-                title="Session expired",
-                icon="hourglass-end",
-                msg="Sorry! The experiment session timed out.",
-            )
+        if self.exp._abort_if_expired():
+            return
 
         proceed = self.current_page.custom_move()
 
@@ -769,6 +759,7 @@ class UserInterface:
     def render(self, page_token):
         """Renders the current page."""
 
+        self.experiment._abort_if_expired()
         page = self.experiment.movement_manager.current_page
         d = {**self.config}
 
