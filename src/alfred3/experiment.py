@@ -24,6 +24,7 @@ import functools
 import logging
 import os
 import smtplib
+import threading
 import time
 from collections.abc import Iterator
 from email.message import EmailMessage
@@ -648,6 +649,17 @@ class ExperimentAdmin(Experiment):
         return config
 
 
+def _session_transition(method):
+    """Serialize terminal transitions with navigation and background aborts."""
+
+    @functools.wraps(method)
+    def transition(self, *args, **kwargs):
+        with self._transition_lock:
+            return method(self, *args, **kwargs)
+
+    return transition
+
+
 class ExperimentSession:
     """
     Coordinates all parts of an experiment session.
@@ -712,6 +724,9 @@ class ExperimentSession:
         self._session = ""  # docs in getter
 
         self.session_timeout = timeout  # docs in getter
+        self._transition_lock = threading.RLock()
+        self._saving_failed = False
+        self._aborting = False
         self.finished: bool = False  # docs in getter
         self.aborted: bool = False  # docs in getter
 
@@ -956,6 +971,19 @@ class ExperimentSession:
             )
             self.movement_manager.move("jump", to=jumpto)
 
+    @_session_transition
+    def _abort_saving_failure(self):
+        if self._aborting or self.aborted or self.finished:
+            return
+        self.log.critical("Background saving failed for 60 seconds. Aborting session.")
+        try:
+            self.abort(reason="error")
+        except Exception:
+            self.aborted = True
+            self._aborted_because = "error"
+            self.log.exception("Could not complete the abort after a saving failure.")
+
+    @_session_transition
     def abort(
         self,
         reason: str,
@@ -1022,8 +1050,23 @@ class ExperimentSession:
             )
             return
 
+        # A callback can re-enter abort on the same thread while holding the RLock.
+        if self._aborting:
+            return
+        self._aborting = True
+        try:
+            self._complete_abort(reason, title, msg, icon, page)
+        finally:
+            self._aborting = False
+
+    def _complete_abort(self, reason, title, msg, icon, page):
         for func in self.abort_functions:
-            func(self)
+            try:
+                func(self)
+            except Exception:
+                if not self._saving_failed:
+                    raise
+                self.log.exception("Abort callback failed after a saving failure.")
 
         pg_name = "_abort_" + uuid4().hex
 
@@ -1065,6 +1108,7 @@ class ExperimentSession:
         self._aborted_because = reason
         self._save_data()
 
+    @_session_transition
     def finish(self):
         """
         Closes all previous pages and saves data.
@@ -1098,6 +1142,8 @@ class ExperimentSession:
                         self += al.TextEntry(name="el2")
 
         """
+        if self._saving_failed:
+            return self._abort_saving_failure()
         if self.aborted:
             msg = (
                 "ExperimentSession.finish() called, but the experiment was already"

@@ -13,6 +13,10 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from configparser import SectionProxy
+from copy import deepcopy
+from functools import partial
+from itertools import count
+from math import nextafter
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,29 +24,33 @@ import pymongo
 from pymongo.collection import ReturnDocument
 
 from . import alfredlog
+from ._save_recovery import Recovery
 from .config import ExperimentConfig
 from .exceptions import SavingAgentException, SavingAgentRunException
 
 _logger = logging.getLogger(__name__)
 
-# task = (priority, save_time, level, task_id, e, data, self, agent)
-# def _do_saving(self, data: dict, name: str, level: int, data_time: float):
+_recovery = Recovery()
 
 
 class _SavingEvent(threading.Event):
     """Signal task completion while retaining an unexpected saving error."""
 
-    def __init__(self):
+    def __init__(self, version, sync, final):
         super().__init__()
         self.exception = None
         self.saved = False
+        self.version = version
+        self.sync = sync
+        self.final = final
 
 
-def _save_worker():
+def _save_worker(timeout=0):
     """Takes a data dictionary and saving_agent_controller from the
     global saving queue and calls the saving method of the controller.
     """
-    while True:
+    while not _quit_event.is_set():
+        delay = _recovery.poll() if _recovery.pending else timeout
         try:
             (
                 _,
@@ -53,13 +61,13 @@ def _save_worker():
                 data,
                 sa_controller,
                 agent_name,
-            ) = _queue.get_nowait()
+            ) = _queue.get(timeout=min(delay, timeout))
         except queue.Empty:
+            if _recovery.pending:
+                _recovery.retry()
             break
         try:
-            event.saved = sa_controller._do_saving(
-                data=data, agent_name=agent_name, level=lvl, data_time=t
-            )
+            sa_controller._execute(event, data, agent_name, lvl, t)
         except Exception as exc:
             event.exception = exc
             _logger.critical(
@@ -74,15 +82,16 @@ def _save_looper(sleeptime: int = 1):
     """Makes continuous calls to the :func:`_save_worker`.
 
     Args:
-        sleeptime: Seconds between two calls to :func:`_save_worker`.
+        sleeptime: Maximum idle wait in seconds before checking for shutdown.
     """
     while not _quit_event.is_set():
-        _save_worker()
-        time.sleep(sleeptime)
+        _save_worker(timeout=sleeptime)
 
 
 def wait_for_saving_thread():
     """
+    Wait for submitted tasks. A future recovery attempt is not a queued task.
+
     .. todo::
         implement end_session of Logger into this method and execute for all
         experiment types!
@@ -827,6 +836,11 @@ class SavingAgentController:
 
         self._agents = {}
         self._failure_agents = {}
+        self._standard = False
+        self._versions = count(1)
+        self._confirmed = 0
+        self._watermark = 0
+        self._last_time = 0
         self._experiment = experiment
         self.log = alfredlog.QueuedLoggingInterface(base_logger=__name__)
         self.log.add_queue_logger(self, __name__)
@@ -916,6 +930,7 @@ class SavingAgentController:
             if not agents:
                 return [SavingAgentRunException("No eligible saving agent.")]
 
+        version = next(self._versions)
         for agent in agents:
             try:
                 saved = self._queue_task(
@@ -924,6 +939,8 @@ class SavingAgentController:
                     agent_name=agent.name,
                     sync=sync,
                     data_time=data_time,
+                    version=version,
+                    final=require_one,
                 )
                 if require_one and not saved:
                     raise SavingAgentRunException(
@@ -974,6 +991,9 @@ class SavingAgentController:
         agent_name: str,
         sync: bool = False,
         data_time: float = None,
+        *,
+        version=None,
+        final=False,
     ):
         """Puts a saving task into the app-wide saving queue.
 
@@ -988,11 +1008,19 @@ class SavingAgentController:
                 was completed. Defaults to False.
         """
 
+        if version is None:
+            version = next(self._versions)
+        if self._standard:
+            # Session dictionaries contain live references, including adata.
+            data = deepcopy(data)
+            if data_time is None:
+                data_time = max(time.time(), nextafter(self._last_time, float("inf")))
+                self._last_time = data_time
         save_time = time.time() if data_time is None else data_time
         task_id = uuid4()
 
         priority = 1 if sync else 5
-        e = _SavingEvent()
+        e = _SavingEvent(version, sync, final)
 
         task = (priority, save_time, level, task_id, e, data, self, agent_name)
         _queue.put(task)
@@ -1005,6 +1033,54 @@ class SavingAgentController:
                 ) from e.exception
             return e.saved
 
+    def _can_replay(self, agent):
+        """Only built-in replacement writers have known retry semantics."""
+        if type(agent) not in (
+            LocalSavingAgent,
+            AutoLocalSavingAgent,
+            MongoSavingAgent,
+            AutoMongoSavingAgent,
+        ):
+            return False
+        return all(self._can_replay(a) for a in agent.fallback_agents)
+
+    def _execute(self, event, data, name, level, stamp):
+        if self._standard:
+            if stamp < self._watermark:
+                return
+            if not _recovery.check(self, event.version, data, event.final):
+                return
+        agent = self.agents.get(name)
+        try:
+            event.saved = self._do_saving(data.copy(), name, level, stamp)
+        except Exception:
+            if self._standard and not event.sync:
+                self._watermark = stamp
+                replay = None
+                if self._can_replay(agent) and all(
+                    self._can_replay(a) for a in self._failure_agents.values()
+                ):
+                    replay = partial(
+                        self._retry, event.version, data, agent, level, stamp
+                    )
+                _recovery.failed(self, event.version, data, replay)
+            raise
+        if self._standard and event.saved:
+            self._watermark = stamp
+            _recovery.saved(self, event.version)
+
+    def _retry(self, version, data, agent, level, stamp):
+        if self.experiment.aborted or self.experiment.finished:
+            return
+        if self.agents.get(agent.name) is not agent or not self._can_replay(agent):
+            return
+        if not all(self._can_replay(a) for a in self._failure_agents.values()):
+            return
+        if not _recovery.check(self, version, data, False):
+            return
+        if self._do_saving(data.copy(), agent.name, level, stamp):
+            _recovery.saved(self, version)
+
     def _do_saving(self, data: dict, agent_name: str, level: int, data_time: float):
         """
         Starts the execution of a task with the given saving agent.
@@ -1015,9 +1091,14 @@ class SavingAgentController:
         If the option "save_data" in section "data" of config.conf is
         set to "false", no data will be saved.
         """
-        if not self.experiment.config.getboolean("data", "save_data"):
+        config = self.experiment.config
+        if not config.getboolean("data", "save_data"):
             self.log.debug("Option 'save_data' was 'false'. Not saving any data.")
             return
+        if config.getboolean("general", "debug") and config.getboolean(
+            "debug", "disable_saving"
+        ):
+            return False
 
         agent = self.agents[agent_name]
         saved, reason = agent.save_data(data=data, level=level, data_time=data_time)
@@ -1092,6 +1173,7 @@ class DataSaver:
         self.mongo_manager = MongoManager(self.experiment)
         self.main = self._init_main_controller()
         self.unlinked = self._init_unlinked_controller()
+        self.main._standard = self.unlinked._standard = True
 
     def _init_main_controller(self):
         exp = self.experiment

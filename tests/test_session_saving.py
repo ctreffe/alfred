@@ -1,5 +1,6 @@
 import csv
 import json
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -268,3 +269,345 @@ def test_local_server_does_not_show_success_on_save_failure(session, monkeypatch
     assert not session.finished and session.aborted
     assert b"Something went wrong" in response.data
     log.exception.assert_called_once()
+
+
+def test_idle_retry_keeps_submitted_snapshot(session, monkeypatch):
+    controller = session.data_saver.main
+    writer = controller.agents["data"]
+    saved = threading.Event()
+    calls = []
+
+    def fail_once(data):
+        calls.append(data["additional_data"]["values"][:])
+        if len(calls) == 1:
+            raise OSError
+        saved.set()
+
+    monkeypatch.setattr(writer, "_save", fail_once)
+    session.adata["values"] = [1]
+    controller.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    session.adata["values"].append(2)
+    assert saved.wait(3)
+    assert calls == [[1], [1]]
+
+
+def test_newer_failure_keeps_first_deadline(session, monkeypatch):
+    from alfred3.saving_agent import _recovery
+
+    controller = session.data_saver.unlinked
+    writer = controller.agents["local_unlinked"]
+    save = writer._save
+    monkeypatch.setattr(writer, "_save", Mock(side_effect=OSError))
+    session.current_page.save_data(99)
+    wait_for_saving_thread()
+    deadline = _recovery.pending[controller].deadline
+    session.current_page._set_data({"answer": "updated"})
+    session.current_page.save_data(99)
+    wait_for_saving_thread()
+    session.data_saver.main.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    assert _recovery.pending[controller].deadline == deadline
+
+    monkeypatch.setattr(writer, "_save", save)
+    session.finish()
+    assert controller not in _recovery.pending
+    assert session.finished
+    row = json.loads(writer.file.read_text(encoding="utf-8"))
+    assert row["exp_data"]["answer"]["value"] == "updated"
+
+
+def test_in_flight_retry_cannot_overwrite_newer_answer(session, monkeypatch):
+    from alfred3.saving_agent import _recovery
+
+    writer = session.data_saver.unlinked.agents["local_unlinked"]
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def write(data):
+        calls.append(data["exp_data"]["answer"]["value"])
+        if len(calls) == 1:
+            raise OSError
+        if len(calls) == 2:
+            entered.set()
+            assert release.wait(3)
+
+    monkeypatch.setattr(writer, "_save", write)
+    session.current_page.save_data(99)
+    assert entered.wait(3)
+    try:
+        session.current_page._set_data({"answer": "new"})
+        session.current_page.save_data(99)
+        assert session.data_saver.unlinked in _recovery.pending
+    finally:
+        release.set()
+    wait_for_saving_thread()
+    assert calls == ["sample", "sample", "new"]
+    assert session.data_saver.unlinked not in _recovery.pending
+
+
+@pytest.mark.parametrize("route", ["parallel", "fallback", "failure"])
+def test_one_confirmed_copy_stops_recovery(session, monkeypatch, tmp_path, route):
+    from alfred3.saving_agent import LocalSavingAgent, _recovery
+
+    main = session.data_saver.main
+    primary = main.agents["data"]
+    broken = Mock(side_effect=OSError)
+    monkeypatch.setattr(primary, "_save", broken)
+    backup = LocalSavingAgent("copy.json", tmp_path, experiment=session, name="second")
+    if route == "parallel":
+        main.append(backup)
+    elif route == "fallback":
+        primary.append_fallback(backup)
+    else:
+        main.append_failure_agent(backup)
+
+    main.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    broken.assert_called_once()
+    assert backup.file.exists()
+    assert main not in _recovery.pending
+
+
+def test_expiry_aborts_once_even_if_hook_fails(session, monkeypatch):
+    from alfred3 import _save_recovery
+    from alfred3.saving_agent import _recovery
+
+    monkeypatch.setattr(_save_recovery, "_WINDOW", 0.2)
+    monkeypatch.setattr(_save_recovery, "_OFFSETS", (0.01, 0.04, 0.08, 0.12))
+    controller = session.data_saver.unlinked
+    writer = controller.agents["local_unlinked"]
+    broken = Mock(side_effect=OSError)
+    monkeypatch.setattr(writer, "_save", broken)
+    aborted = threading.Event()
+    hook = Mock(side_effect=RuntimeError)
+    session.abort_functions.extend([hook, lambda exp: aborted.set()])
+    session.current_page.save_data(99)
+    assert aborted.wait(3)
+    session.forward()
+    session.finish()
+    wait_for_saving_thread()
+
+    assert session.aborted and not session.finished
+    assert session._aborted_because == "error"
+    hook.assert_called_once()
+    assert broken.call_count == 6  # Initial, four retries and the terminal save.
+    assert controller not in _recovery.pending
+    assert session.current_page.title == "Experiment aborted"
+
+
+def test_custom_writer_is_not_replayed(session, monkeypatch):
+    from alfred3.saving_agent import _recovery
+
+    main = session.data_saver.main
+    main.remove_agent("data")
+    writer = add_failure(session)
+    broken = Mock(side_effect=OSError)
+    monkeypatch.setattr(writer, "_save", broken)
+    main.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    assert _recovery.pending[main].replay is None
+    session.abort(reason="synthetic")
+    wait_for_saving_thread()
+    assert main not in _recovery.pending
+    assert broken.call_count == 2
+
+
+def test_outdated_or_incomplete_write_cannot_clear_failure(session, monkeypatch):
+    from alfred3.saving_agent import _recovery
+
+    main = session.data_saver.main
+    writer = main.agents["data"]
+    session.adata["answer"] = "original"
+    data = session.data_manager.session_data
+    write = Mock(side_effect=OSError)
+    monkeypatch.setattr(writer, "_save", write)
+    main.save_with_all_agents(data, 99)
+    wait_for_saving_thread()
+    write.side_effect = None
+    main.save_with_agent(data, writer.name, 99, sync=True, data_time=1)
+    with pytest.raises(SavingAgentRunException):
+        main.save_with_all_agents({**data, "additional_data": {}}, 99, sync=True)
+    write.assert_called_once()
+    assert main in _recovery.pending
+
+    session.adata["answer"] = "updated"
+    main.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    assert main not in _recovery.pending
+    assert write.call_args.args[0]["additional_data"]["answer"] == "updated"
+
+
+def test_failed_update_replaces_retry_payload(session, monkeypatch):
+    from alfred3.saving_agent import _recovery
+
+    writer = session.data_saver.unlinked.agents["local_unlinked"]
+    calls = []
+    saved = threading.Event()
+
+    def fail_twice(data):
+        calls.append(data["exp_data"]["answer"]["value"])
+        if len(calls) <= 2:
+            raise OSError
+        saved.set()
+
+    monkeypatch.setattr(writer, "_save", fail_twice)
+    session.current_page.save_data(99)
+    wait_for_saving_thread()
+    session.current_page._set_data({"answer": "updated"})
+    session.current_page.save_data(99)
+    assert saved.wait(3)
+    # A synchronous task also acts as a barrier after the retry.
+    session.data_saver.main.save_with_all_agents(
+        session.data_manager.session_data, 99, sync=True
+    )
+    assert calls == ["sample", "updated", "updated"]
+    assert session.data_saver.unlinked not in _recovery.pending
+
+
+def test_incomplete_finish_cannot_claim_success(session, monkeypatch):
+    main = session.data_saver.main
+    writer = main.agents["data"]
+    save = writer._save
+    session.adata["required"] = "pending"
+    monkeypatch.setattr(writer, "_save", Mock(side_effect=OSError))
+    main.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    monkeypatch.setattr(writer, "_save", save)
+    del session.adata["required"]
+
+    with pytest.raises(SavingAgentRunException):
+        session.finish()
+    assert not session.finished
+    assert not json.loads(writer.file.read_text(encoding="utf-8"))["exp_finished"]
+    session.abort(reason="synthetic")
+    wait_for_saving_thread()
+
+
+def test_skipped_and_disabled_writes_do_not_start_recovery(session, monkeypatch):
+    from alfred3.saving_agent import _recovery
+
+    controller = session.data_saver.unlinked
+    write = Mock(side_effect=OSError)
+    monkeypatch.setattr(controller.agents["local_unlinked"], "_save", write)
+    session.current_page.save_data(1)
+    wait_for_saving_thread()
+    session.config.set("data", "save_data", "false")
+    session.current_page.save_data(99)
+    wait_for_saving_thread()
+    write.assert_not_called()
+    assert controller not in _recovery.pending
+
+
+def test_prioritized_save_supersedes_queued_write(session, monkeypatch):
+    from alfred3 import saving_agent as sa
+
+    main = session.data_saver.main
+    writer = main.agents["data"]
+    separate = session.data_saver.unlinked.agents["local_unlinked"]
+    entered, release, queued = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def hold_worker(data):
+        entered.set()
+        assert release.wait(3)
+
+    put = sa._queue.put
+
+    def signal_submission(task):
+        put(task)
+        if task[0] == 1:
+            queued.set()
+
+    def record(data):
+        calls.append(data["additional_data"]["answer"])
+
+    def submit():
+        main.save_with_all_agents(session.data_manager.session_data, 99, sync=True)
+
+    monkeypatch.setattr(separate, "_save", hold_worker)
+    monkeypatch.setattr(writer, "_save", record)
+    monkeypatch.setattr(sa._queue, "put", signal_submission)
+    session.current_page.save_data(99)
+    assert entered.wait(3)
+    try:
+        session.adata["answer"] = "old"
+        main.save_with_all_agents(session.data_manager.session_data, 99)
+        session.adata["answer"] = "new"
+        thread = threading.Thread(target=submit)
+        thread.start()
+        assert queued.wait(2)
+    finally:
+        release.set()
+    thread.join(3)
+    wait_for_saving_thread()
+    assert not thread.is_alive()
+    assert calls == ["new"]
+
+
+def test_debug_skip_cannot_confirm_outstanding_save(session, monkeypatch):
+    from alfred3.saving_agent import _recovery
+
+    main = session.data_saver.main
+    writer = main.agents["data"]
+    save = writer._save
+    monkeypatch.setattr(writer, "_save", Mock(side_effect=OSError))
+    main.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    session.config.set("general", "debug", "true")
+    session.config.set("debug", "disable_saving", "true")
+    main.save_with_all_agents(session.data_manager.session_data, 99)
+    wait_for_saving_thread()
+    assert main in _recovery.pending
+    session.config.set("general", "debug", "false")
+    monkeypatch.setattr(writer, "_save", save)
+    session.finish()
+    assert main not in _recovery.pending
+
+
+@pytest.mark.parametrize("action", ["finish", "forward", "abort"])
+def test_saving_failure_does_not_repeat_abort_hooks(session, monkeypatch, action):
+    from alfred3 import _save_recovery
+
+    monkeypatch.setattr(_save_recovery, "_WINDOW", 0.15)
+    writer = session.data_saver.unlinked.agents["local_unlinked"]
+    monkeypatch.setattr(writer, "_save", Mock(side_effect=OSError))
+    entered = threading.Event()
+    calls = []
+
+    def on_abort(exp):
+        calls.append(action)
+        entered.set()
+        if len(calls) == 1:
+            if action == "abort":
+                exp.abort(reason="nested")
+            else:
+                getattr(exp, action)()
+
+    after = Mock()
+    finish = Mock()
+    session.abort_functions.extend([on_abort, after])
+    session.finish_functions.append(finish)
+    session.current_page.save_data(99)
+    assert entered.wait(3)
+    # Wait for the background transition to finish before checking its effects.
+    with session._transition_lock:
+        assert calls == [action]
+        after.assert_called_once_with(session)
+        finish.assert_not_called()
+        assert session.aborted and not session.finished
+        assert session._aborted_because == "error"
+        assert session.current_page.title == "Experiment aborted"
+    wait_for_saving_thread()
+
+
+def test_failed_regular_abort_allows_another_attempt(session):
+    hook = Mock(side_effect=[RuntimeError("synthetic"), None])
+    session.abort_functions.append(hook)
+    with pytest.raises(RuntimeError, match="synthetic"):
+        session.abort(reason="first")
+    assert not session.aborted
+    session.abort(reason="second")
+    wait_for_saving_thread()
+    assert session.aborted and session._aborted_because == "second"
+    assert hook.call_count == 2
