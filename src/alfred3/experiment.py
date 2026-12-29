@@ -247,7 +247,7 @@ class Experiment:
             self.finish_functions.append(func)
             return func
 
-        return wrapper
+        return wrapper()
 
     def member(
         self, _member=None, *, of_section: str = "_content", admin: bool = False
